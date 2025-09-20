@@ -1,0 +1,253 @@
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration
+{
+    /**
+     * Run the migrations.
+     */
+    public function up(): void
+    {
+        // 1) Normalisasi status lama → 'pending'
+        try {
+            DB::table('business_trips')->whereIn('status', ['draft', 'submitted'])->update(['status' => 'pending']);
+        } catch (\Throwable $e) {
+            // abaikan jika kolom status sudah berbeda
+        }
+
+        // 2) Tambah kolom-kolom baru (sebagian dibuat nullable dulu agar aman untuk data existing)
+        Schema::table('business_trips', function (Blueprint $t) {
+            if (!Schema::hasColumn('business_trips', 'rate_id')) {
+                $t->unsignedBigInteger('rate_id')->nullable()->after('employee_id');
+            }
+            if (!Schema::hasColumn('business_trips', 'destination')) {
+                $t->string('destination', 120)->nullable()->after('end_date');
+            }
+            // purpose sudah ada; akan kita ubah via DB::statement jadi nullable(200)
+
+            if (!Schema::hasColumn('business_trips', 'hotel_nights')) {
+                $t->unsignedSmallInteger('hotel_nights')->default(0)->after('use_office_vehicle');
+            }
+            if (!Schema::hasColumn('business_trips', 'hotel_amount')) {
+                $t->decimal('hotel_amount', 14, 2)->default(0)->after('hotel_nights');
+            }
+            if (!Schema::hasColumn('business_trips', 'days')) {
+                $t->unsignedSmallInteger('days')->default(0)->after('hotel_amount');
+            }
+            if (!Schema::hasColumn('business_trips', 'amount_pocket')) {
+                $t->decimal('amount_pocket', 14, 2)->default(0)->after('days');
+            }
+            if (!Schema::hasColumn('business_trips', 'amount_meal')) {
+                $t->decimal('amount_meal', 14, 2)->default(0)->after('amount_pocket');
+            }
+            if (!Schema::hasColumn('business_trips', 'amount_transport')) {
+                $t->decimal('amount_transport', 14, 2)->default(0)->after('amount_meal');
+            }
+            if (!Schema::hasColumn('business_trips', 'amount_hotel')) {
+                $t->decimal('amount_hotel', 14, 2)->default(0)->after('amount_transport');
+            }
+            if (!Schema::hasColumn('business_trips', 'amount_total')) {
+                $t->decimal('amount_total', 14, 2)->default(0)->after('amount_hotel');
+            }
+            if (!Schema::hasColumn('business_trips', 'approver_id')) {
+                $t->unsignedBigInteger('approver_id')->nullable()->after('amount_total');
+            }
+            if (!Schema::hasColumn('business_trips', 'approved_at')) {
+                $t->timestamp('approved_at')->nullable()->after('approver_id');
+            }
+            if (!Schema::hasColumn('business_trips', 'attachment_path')) {
+                $t->string('attachment_path')->nullable()->after('approved_at');
+            }
+            if (!Schema::hasColumn('business_trips', 'created_by')) {
+                $t->unsignedBigInteger('created_by')->nullable()->after('attachment_path');
+            }
+
+            // index komposit
+            $t->index(['employee_id', 'start_date', 'end_date'], 'bt_emp_date_idx');
+        });
+
+        // 3) Backfill rate_id dari bt_master_id (jika ada)
+        if (Schema::hasColumn('business_trips', 'bt_master_id') && Schema::hasColumn('business_trips', 'rate_id')) {
+            DB::statement('UPDATE business_trips SET rate_id = bt_master_id WHERE rate_id IS NULL');
+        }
+
+        // 4) Backfill destination dari cities (opsional, jika tabel cities ada)
+        if (Schema::hasColumn('business_trips', 'city_id') && Schema::hasTable('cities') && Schema::hasColumn('cities', 'name')) {
+            try {
+                DB::statement('UPDATE business_trips bt JOIN cities c ON c.id = bt.city_id SET bt.destination = c.name WHERE bt.destination IS NULL');
+            } catch (\Throwable $e) {
+                // abaikan jika DB tidak mendukung UPDATE JOIN
+            }
+        }
+        // 5) Ubah kolom purpose: VARCHAR(200) NULL
+        try {
+            DB::statement('ALTER TABLE business_trips MODIFY purpose VARCHAR(200) NULL');
+        } catch (\Throwable $e) {
+            // fallback diabaikan
+        }
+
+        // 6) Mapping total_allowance → amount_total lalu hapus total_allowance
+        if (Schema::hasColumn('business_trips', 'total_allowance') && Schema::hasColumn('business_trips', 'amount_total')) {
+            DB::statement('UPDATE business_trips SET amount_total = COALESCE(amount_total,0) + COALESCE(total_allowance,0)');
+        }
+
+        // 7) Sesuaikan ENUM status (pending/approved/rejected)
+        try {
+            DB::statement("ALTER TABLE business_trips MODIFY status ENUM('pending','approved','rejected') NOT NULL DEFAULT 'pending'");
+        } catch (\Throwable $e) {
+            // jika enum sudah sesuai, abaikan
+        }
+
+        // 8) Isi created_by default (wajib untuk NOT NULL)
+        $defaultUserId = DB::table('users')->orderBy('id')->value('id');
+        if ($defaultUserId) {
+            DB::table('business_trips')->whereNull('created_by')->update(['created_by' => $defaultUserId]);
+        }
+
+        // 9) Set NOT NULL utk kolom yang harus wajib (pakai ALTER agar tidak perlu doctrine/dbal)
+        try {
+            DB::statement('ALTER TABLE business_trips MODIFY created_by BIGINT UNSIGNED NOT NULL');
+        } catch (\Throwable $e) {
+        }
+        try {
+            // rate_id wajib
+            DB::statement('ALTER TABLE business_trips MODIFY rate_id BIGINT UNSIGNED NOT NULL');
+        } catch (\Throwable $e) {
+        }
+
+        // 10) Hapus kolom lama yang tidak diperlukan
+        Schema::table('business_trips', function (Blueprint $t) {
+            // --- bt_master_id ---
+            try {
+                $t->dropForeign(['bt_master_id']);
+            } catch (\Throwable $e) {
+            }
+            try {
+                $t->dropForeign('business_trips_bt_master_id_foreign');
+            } catch (\Throwable $e) {
+            }
+
+            // kadang ada index tersisa (nama lazim: business_trips_bt_master_id_index)
+            try {
+                $t->dropIndex('business_trips_bt_master_id_index');
+            } catch (\Throwable $e) {
+            }
+
+            if (Schema::hasColumn('business_trips', 'bt_master_id')) {
+                $t->dropColumn('bt_master_id');
+            }
+
+            // --- city_id ---
+            try {
+                $t->dropForeign(['city_id']);
+            } catch (\Throwable $e) {
+            }
+            try {
+                $t->dropForeign('business_trips_city_id_foreign');
+            } catch (\Throwable $e) {
+            }
+
+            // nama index bisa berbeda-beda; coba lepaskan yang umum
+            try {
+                $t->dropIndex('business_trips_city_id_index');
+            } catch (\Throwable $e) {
+            }
+
+            if (Schema::hasColumn('business_trips', 'city_id')) {
+                $t->dropColumn('city_id');
+            }
+
+            // kolom lama lainnya
+            if (Schema::hasColumn('business_trips', 'total_allowance')) {
+                $t->dropColumn('total_allowance');
+            }
+        });
+
+        // 11) Tambah FK (gunakan try-catch untuk menghindari double-FK)
+        Schema::table('business_trips', function (Blueprint $t) {
+            // employee_id sudah ada; tambahkan FK jika belum
+            try {
+                $t->foreign('employee_id')->references('id')->on('employees')->cascadeOnDelete();
+            } catch (\Throwable $e) {
+            }
+            try {
+                $t->foreign('rate_id')->references('id')->on('business_trip_rates');
+            } catch (\Throwable $e) {
+            }
+            try {
+                $t->foreign('approver_id')->references('id')->on('users')->nullOnDelete();
+            } catch (\Throwable $e) {
+            }
+            try {
+                $t->foreign('created_by')->references('id')->on('users')->cascadeOnDelete();
+            } catch (\Throwable $e) {
+            }
+        });
+    }
+
+    /**
+     * Reverse the migrations.
+     */
+    public function down(): void
+    {
+        // Rollback minimal (tidak 100% mengembalikan skema awal, tapi aman untuk turun versi)
+        Schema::table('business_trips', function (Blueprint $t) {
+            // drop FK baru
+            try {
+                $t->dropForeign(['rate_id']);
+            } catch (\Throwable $e) {
+            }
+            try {
+                $t->dropForeign(['approver_id']);
+            } catch (\Throwable $e) {
+            }
+            try {
+                $t->dropForeign(['created_by']);
+            } catch (\Throwable $e) {
+            }
+            try {
+                $t->dropIndex('bt_emp_date_idx');
+            } catch (\Throwable $e) {
+            }
+
+            // re-add kolom lama (tanpa data backfill penuh)
+            if (!Schema::hasColumn('business_trips', 'bt_master_id')) {
+                $t->unsignedBigInteger('bt_master_id')->nullable();
+            }
+            if (!Schema::hasColumn('business_trips', 'city_id')) {
+                $t->unsignedBigInteger('city_id')->nullable();
+            }
+            if (!Schema::hasColumn('business_trips', 'total_allowance')) {
+                $t->integer('total_allowance')->default(0);
+            }
+
+            // drop kolom baru
+            foreach (
+                [
+                    'rate_id',
+                    'destination',
+                    'hotel_nights',
+                    'hotel_amount',
+                    'days',
+                    'amount_pocket',
+                    'amount_meal',
+                    'amount_transport',
+                    'amount_hotel',
+                    'amount_total',
+                    'approver_id',
+                    'approved_at',
+                    'attachment_path',
+                    'created_by'
+                ] as $col
+            ) {
+                if (Schema::hasColumn('business_trips', $col)) {
+                    $t->dropColumn($col);
+                }
+            }
+        });
+    }
+};
