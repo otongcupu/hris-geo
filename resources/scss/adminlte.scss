@@ -1,0 +1,12 @@
+/* Font Awesome (ikon) */
+@import "@fortawesome/fontawesome-free/css/all.min.css";
+@import "overlayscrollbars/styles/overlayscrollbars.css";
+
+/* AdminLTE 4 core */
+@import "admin-lte/dist/css/adminlte.css";
+@import "./custom.scss";
+
+/* Tempatkan custom style kamu di bawah ini */
+:root {
+    --bs-body-bg: #f4f6f9;
+}
